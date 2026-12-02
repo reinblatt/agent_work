@@ -2,38 +2,138 @@ use crate::app::{db_lock, get_truthy_string, parse_body, require_api_key, ApiErr
 use crate::db::audit;
 use axum::{body::Bytes, extract::{Path, State}, http::HeaderMap, Json};
 use rusqlite::{params, OptionalExtension};
-use safe_endpoint_shared::{env_or, now, random_hex};
+use safe_endpoint_shared::{
+    base64_encode_wrapped, env_or, now, random_hex, shell_quote,
+};
 use serde_json::{json, Map, Value};
 use std::path::Path as FsPath;
 use std::process::Command;
 use std::sync::Arc;
 
+fn agent_binary_path() -> String {
+    env_or("AGENT_BINARY_PATH", "/app/agent")
+}
+
+fn agent_artifact_url() -> String {
+    env_or("AGENT_ARTIFACT_URL", "")
+}
+
+pub fn agent_binary_available() -> bool {
+    FsPath::new(&agent_binary_path()).is_file() || !agent_artifact_url().is_empty()
+}
+
+fn agent_binary_section() -> String {
+    let path = agent_binary_path();
+    if let Ok(bytes) = std::fs::read(&path) {
+        return format!(
+            "base64 -d > /opt/safe-endpoint/agent <<'AGENT_BINARY'\n{}AGENT_BINARY\n",
+            base64_encode_wrapped(&bytes, 76)
+        );
+    }
+    let artifact_url = agent_artifact_url();
+    if !artifact_url.is_empty() {
+        return format!(
+            "curl --proto '=https' --tlsv1.2 -fsSL {} -o /opt/safe-endpoint/agent\n",
+            shell_quote(&artifact_url)
+        );
+    }
+    "if [ -f ./agent ]; then cp ./agent /opt/safe-endpoint/agent; \
+     elif [ -f ./safe-endpoint-agent ]; then cp ./safe-endpoint-agent /opt/safe-endpoint/agent; \
+     else echo 'agent binary not available for deployment' >&2; exit 1; fi\n"
+        .to_string()
+}
+
+fn ca_bundle_section() -> String {
+    let path = env_or("AGENT_CA_BUNDLE", "/app/certs/ca.crt");
+    match std::fs::read(&path) {
+        Ok(bytes) => format!(
+            "base64 -d > /etc/safe-endpoint/ca.crt <<'AGENT_CA'\n{}AGENT_CA\nchmod 0644 /etc/safe-endpoint/ca.crt\n",
+            base64_encode_wrapped(&bytes, 76)
+        ),
+        Err(_) => String::new(),
+    }
+}
+
 pub fn install_script(control_plane_url: &str, enrollment_token: &str, agent_id: &str) -> String {
+    let environment = format!(
+        "printf 'CONTROL_PLANE_URL=%s\\nENROLLMENT_TOKEN=%s\\nAGENT_ID=%s\\nAGENT_ROLE=%s\\nREQUESTS_CA_BUNDLE=%s\\n' \
+         {url} {token} {agent_id} 'endpoint' '/etc/safe-endpoint/ca.crt' > /etc/safe-endpoint/agent.env\n",
+        url = shell_quote(control_plane_url),
+        token = shell_quote(enrollment_token),
+        agent_id = shell_quote(agent_id),
+    );
     format!(
-        "#!/bin/sh\nset -eu\n\
-export CONTROL_PLANE_URL='{url}'\n\
-export ENROLLMENT_TOKEN='{token}'\n\
-export AGENT_ID='{agent_id}'\n\
-export REQUESTS_CA_BUNDLE='${{REQUESTS_CA_BUNDLE:-/etc/safe-endpoint/ca.crt}}'\n\
-mkdir -p /etc/safe-endpoint /opt/safe-endpoint\n\
-install -m 0755 safe-endpoint-agent /usr/local/bin/safe-endpoint-agent\n\
+        "#!/bin/sh\nset -eu\numask 077\n\
+mkdir -p /etc/safe-endpoint /opt/safe-endpoint /var/log\n\
+{binary}\
+chmod 0755 /opt/safe-endpoint/agent\n\
+install -m 0755 /opt/safe-endpoint/agent /usr/local/bin/safe-endpoint-agent\n\
+{ca}\
+{environment}\
+chmod 0600 /etc/safe-endpoint/agent.env\n\
 if command -v systemctl >/dev/null 2>&1; then\n\
-  install -m 0644 /dev/stdin /etc/systemd/system/safe-endpoint-agent.service <<'UNIT'\n\
+  cat > /etc/systemd/system/safe-endpoint-agent.service <<'UNIT'\n\
 [Unit]\nDescription=Safe Endpoint Agent\nAfter=network-online.target\nWants=network-online.target\n\
 [Service]\nType=simple\nEnvironmentFile=/etc/safe-endpoint/agent.env\nExecStart=/usr/local/bin/safe-endpoint-agent\nRestart=always\nRestartSec=5\n\
+NoNewPrivileges=no\n\
 [Install]\nWantedBy=multi-user.target\n\
 UNIT\n\
-  printf 'CONTROL_PLANE_URL=%s\\nENROLLMENT_TOKEN=%s\\nAGENT_ID=%s\\n' '{url}' '{token}' '{agent_id}' > /etc/safe-endpoint/agent.env\n\
-  chmod 0600 /etc/safe-endpoint/agent.env\n\
   systemctl daemon-reload\n\
   systemctl enable --now safe-endpoint-agent\n\
 else\n\
-  nohup safe-endpoint-agent >/var/log/safe-endpoint-agent.log 2>&1 &\n\
+  nohup /usr/local/bin/safe-endpoint-agent >/var/log/safe-endpoint-agent.log 2>&1 &\n\
 fi\n",
-        url = control_plane_url,
-        token = enrollment_token,
-        agent_id = agent_id,
+        binary = agent_binary_section(),
+        ca = ca_bundle_section(),
+        environment = environment,
     )
+}
+
+fn valid_ssh_address(address: &str) -> bool {
+    !address.is_empty()
+        && address.len() <= 255
+        && !address.starts_with('-')
+        && address.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_' | ':' | '[' | ']')
+        })
+}
+
+/// Validates that an address is a legitimate hostname or IP suitable for
+/// egress connections. Rejects URLs with schemes, shell metacharacters,
+/// path traversal patterns, and non-hostname/IP structures.
+fn valid_hostname_or_ip(address: &str) -> bool {
+    if address.is_empty() || address.len() > 255 {
+        return false;
+    }
+    // Reject bare URLs with schemes
+    if address.starts_with("http://") || address.starts_with("https://")
+        || address.starts_with("file://") || address.starts_with("ftp://")
+    {
+        return false;
+    }
+    // Reject shell metacharacters and path traversal
+    if address.contains("..") || address.contains('`') || address.contains(';')
+        || address.contains('|') || address.contains('&') || address.contains('$')
+        || address.contains('>') || address.contains('<')
+        || address.contains('(') || address.contains(')')
+    {
+        return false;
+    }
+    // Allow: alphanumeric, dots, hyphens, underscores, colons, brackets (for IPv6)
+    // Reject anything else
+    address.chars().all(|character| {
+        character.is_ascii_alphanumeric()
+            || matches!(character, '.' | '-' | '_' | ':' | '[' | ']')
+    })
+}
+
+fn valid_ssh_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && !user.starts_with('-')
+        && user
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_'))
 }
 
 pub async fn targets_list(
@@ -77,6 +177,12 @@ pub async fn targets_register(
         .ok_or_else(|| ApiError::bad_request("hostname required"))?;
     let address = get_truthy_string(&data, "address")
         .unwrap_or_else(|| hostname.clone());
+    // SSRF/egress allowlist: validate address before storing or using it.
+    if !valid_hostname_or_ip(&address) {
+        return Err(ApiError::bad_request(
+            "invalid target address; scheme or dangerous characters detected",
+        ));
+    }
     let os_type = get_truthy_string(&data, "os_type").unwrap_or_else(|| "linux".to_string());
     let arch = get_truthy_string(&data, "arch").unwrap_or_else(|| "x86_64".to_string());
     let auth_method = get_truthy_string(&data, "auth_method").unwrap_or_else(|| "ssh".to_string());
@@ -116,6 +222,12 @@ pub async fn targets_register(
 }
 
 fn run_ssh(address: &str, key_path: &str, script: &str) -> ApiResult<String> {
+    if !valid_hostname_or_ip(address) {
+        return Err(ApiError::bad_request("invalid ssh address"));
+    }
+    if !valid_ssh_address(address) {
+        return Err(ApiError::bad_request("invalid ssh address format"));
+    }
     let environment = env_or("ENV", "staging").to_ascii_lowercase();
     let strict = if environment == "production" {
         "yes"
@@ -130,6 +242,14 @@ fn run_ssh(address: &str, key_path: &str, script: &str) -> ApiResult<String> {
         }
     }
     let user = env_or("SSH_USER", "root");
+    if !valid_ssh_user(&user) {
+        return Err(ApiError::internal("invalid SSH_USER configured"));
+    }
+    if !key_path.is_empty() && (!FsPath::new(key_path).is_absolute() || !FsPath::new(key_path).is_file()) {
+        return Err(ApiError::bad_request(
+            "ssh key path must be an existing absolute file",
+        ));
+    }
     let mut command = Command::new("ssh");
     command
         .arg("-o")
@@ -151,7 +271,10 @@ fn run_ssh(address: &str, key_path: &str, script: &str) -> ApiResult<String> {
     if !key_path.is_empty() {
         command.arg("-i").arg(key_path);
     }
-    command.arg(format!("{}@{}", user, address)).arg("sh -s");
+    command
+        .arg("--")
+        .arg(format!("{}@{}", user, address))
+        .arg("sh -s");
     let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -210,6 +333,26 @@ pub async fn deploy_agent(
         .unwrap_or_else(|| format!("https://{}:{}", hostname, state.config.port));
     let dry_run = get_truthy_string(&data, "mode").as_deref() == Some("dry-run")
         || data.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    if !dry_run && auth_method != "manual" {
+        if !state.config.allow_remote_deploy {
+            return Err(ApiError::forbidden(
+                "remote deployment is disabled; set ALLOW_REMOTE_DEPLOY=1 to enable it",
+            ));
+        }
+        if !agent_binary_available() {
+            return Err(ApiError::bad_request(
+                "AGENT_BINARY_PATH or AGENT_ARTIFACT_URL must be configured before remote deployment",
+            ));
+        }
+        if !valid_ssh_address(&address) {
+            return Err(ApiError::bad_request("invalid ssh address"));
+        }
+        if !credentials_ref.is_empty() && !FsPath::new(&credentials_ref).is_file() {
+            return Err(ApiError::bad_request(
+                "credentials_ref must point to an existing ssh key file",
+            ));
+        }
+    }
     let script = install_script(&control_plane_url, &enrollment_token, &agent_id);
 
     let (status, log) = if dry_run || auth_method == "manual" {
@@ -316,6 +459,18 @@ pub fn deploy_by_address(
         .get("dry_run")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if !dry_run {
+        if !config.allow_remote_deploy {
+            return Err(ApiError::forbidden(
+                "remote deployment is disabled; set ALLOW_REMOTE_DEPLOY=1 to enable it",
+            ));
+        }
+        if !agent_binary_available() {
+            return Err(ApiError::bad_request(
+                "AGENT_BINARY_PATH or AGENT_ARTIFACT_URL must be configured before remote deployment",
+            ));
+        }
+    }
     let (status, log) = if dry_run {
         ("dry-run".to_string(), script.clone())
     } else {

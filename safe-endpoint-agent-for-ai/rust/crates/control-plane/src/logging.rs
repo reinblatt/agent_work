@@ -1,7 +1,7 @@
 use crate::app::Config;
 use anyhow::Result;
-use serde_json::{json, Value};
-use std::sync::Mutex;
+use serde_json::json;
+use std::io::Write;
 
 pub struct RequestLog {
     pub method: String,
@@ -13,10 +13,7 @@ pub struct RequestLog {
 }
 
 pub fn new_correlation_id() -> String {
-    use rand::RngCore;
-    let mut bytes = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    hex::encode(bytes)
+    safe_endpoint_shared::random_hex(16)
 }
 
 pub fn request_log(config: &Config, request: RequestLog) {
@@ -33,6 +30,19 @@ pub fn request_log(config: &Config, request: RequestLog) {
     let contents = serde_json::to_string(&entry).unwrap_or_default();
     let _ = std::io::stdout().write_all(contents.as_bytes());
     let _ = std::io::stdout().write_all(b"\n");
+    // Also write to persistent log file if log_dir is configured
+    let log_dir = config.log_dir.trim();
+    if !log_dir.is_empty() {
+        let path = std::path::Path::new(log_dir).join("control-plane.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = file.write_all(contents.as_bytes());
+            let _ = file.write_all(b"\n");
+        }
+    }
 }
 
 fn now() -> f64 {
@@ -44,12 +54,15 @@ fn now() -> f64 {
 }
 
 pub fn init_logger(config: &Config) -> Result<()> {
-    let log_dir = config.log_dir.clone();
-    let mut dir = std::path::Path::new(&log_dir);
-    if !dir.as_os_str().is_empty() {
-        std::fs::create_dir_all(&dir)?;
+    let log_dir = config.log_dir.trim();
+    if log_dir.is_empty() {
+        return Ok(());
     }
-    let file = std::fs::File::create(dir.join("control-plane.log"))?;
-    let _ = std::io::BufWriter::new(file).flush();
+    let dir = std::path::Path::new(log_dir);
+    std::fs::create_dir_all(dir)?;
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("control-plane.log"))?;
     Ok(())
 }

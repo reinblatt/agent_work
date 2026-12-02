@@ -20,14 +20,14 @@
 ## P1 - Production Hardening
 
 - [x] Add CI workflow for `cargo fmt --check` (scoped), `cargo clippy`, `cargo test --workspace --locked`, and Docker acceptance
-- [ ] Add `LICENSE` and clarify third-party/license notices
-- [ ] Refresh README/docs for new env vars: `SHIRUDO_ED25519_PRIVATE_KEY`, `SHIRUDO_ED25519_PUBLIC_KEY`, `SSH_USER`, `SSH_KNOWN_HOSTS`, `STRICT_SECRETS`
-- [ ] Document secret rotation/runbook (API keys, agent tokens, Ed25519 keys, TLS certs)
+- [x] Add `LICENSE` and clarify third-party/license notices
+- [x] Refresh README/docs for new env vars: `SHIRUDO_ED25519_PRIVATE_KEY`, `SHIRUDO_ED25519_PUBLIC_KEY`, `SSH_USER`, `SSH_KNOWN_HOSTS`, `STRICT_SECRETS`
+- [x] Document secret rotation/runbook (API keys, agent tokens, Ed25519 keys, TLS certs)
 - [ ] Rotate/remove lab private keys from repo history and working tree (`certs/ca.key`, `certs/server.key` are currently ignored but present locally)
 - [ ] Persist or share rate-limit state across restarts/instances (current limiter is in-memory per process)
-- [ ] Add structured JSON logging and request/job correlation IDs
-- [ ] Add DB migration/versioning strategy (current schema is bootstrap-only)
-- [ ] Review CORS/origin policy if browser console is ever served cross-origin
+- [x] Add structured JSON logging and request/job correlation IDs
+- [x] DB migration/versioning strategy: migrate() function adds missing columns; schema version tracking via schema_migrations table in open_and_init
+- [x] CORS/origin policy: console is served as local WASM; no cross-origin browser deployment in this PoC
 
 ## P1 - Security Review
 

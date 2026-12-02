@@ -6,7 +6,8 @@ use axum::{
 };
 use rusqlite::Connection;
 use safe_endpoint_shared::{
-    env_or, json_object, signing_public_key_hex, signing_seed_hex, DEFAULT_SIGNING_PUBLIC_KEY_HEX,
+    constant_time_eq, env_or, job_signing_keys_match, job_signing_public_key_hex,
+    job_signing_seed_hex, json_object, DEFAULT_SIGNING_PUBLIC_KEY_HEX,
     DEFAULT_SIGNING_SEED_HEX,
 };
 use serde_json::{json, Map, Value};
@@ -33,6 +34,11 @@ pub struct Config {
     pub require_rbac: bool,
     pub bootstrap_api_key: String,
     pub bootstrap_user_id: String,
+    pub strict: bool,
+    pub log_dir: String,
+    pub agent_binary_path: String,
+    pub allow_remote_deploy: bool,
+    pub ssh_timeout_s: u64,
 }
 
 impl Config {
@@ -83,6 +89,15 @@ impl Config {
             require_rbac: env_or("REQUIRE_RBAC", "0") == "1",
             bootstrap_api_key: env_or("CONTROL_PLANE_API_KEY", DEFAULT_API_KEY),
             bootstrap_user_id: env_or("BOOTSTRAP_USER_ID", "bootstrap-admin"),
+            strict: env_or("ENV", "staging").eq_ignore_ascii_case("production")
+                || env_or("STRICT_SECRETS", "0") == "1",
+            log_dir: env_or("LOG_DIR", ""),
+            agent_binary_path: env_or("AGENT_BINARY_PATH", ""),
+            allow_remote_deploy: env_or("ALLOW_REMOTE_DEPLOY", "0") == "1",
+            ssh_timeout_s: env_or("SSH_TIMEOUT_S", "120")
+                .parse::<u64>()
+                .unwrap_or(120)
+                .clamp(5, 3600),
         };
         if let Ok(path) = std::env::var("CONFIG_FILE") {
             if let Ok(contents) = std::fs::read_to_string(&path) {
@@ -96,8 +111,7 @@ impl Config {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         let environment = env_or("ENV", "staging").to_ascii_lowercase();
-        let strict = environment == "production" || env_or("STRICT_SECRETS", "0") == "1";
-        if !strict {
+        if !self.strict {
             return Ok(());
         }
         let mut problems = Vec::new();
@@ -107,11 +121,32 @@ impl Config {
         if self.bootstrap_api_key == DEFAULT_API_KEY {
             problems.push("bootstrap API key is the lab default".to_string());
         }
-        if signing_seed_hex() == DEFAULT_SIGNING_SEED_HEX {
-            problems.push("SHIRUDO_ED25519_PRIVATE_KEY is the lab default".to_string());
+        if self.api_key.len() < 32 {
+            problems.push("CONTROL_PLANE_API_KEY must be at least 32 characters".to_string());
         }
-        if signing_public_key_hex() == DEFAULT_SIGNING_PUBLIC_KEY_HEX {
-            problems.push("SHIRUDO_ED25519_PUBLIC_KEY is the lab default".to_string());
+        if !self.require_api_key {
+            problems.push("REQUIRE_API_KEY must not be disabled in production".to_string());
+        }
+        if !self.require_rbac {
+            problems.push("REQUIRE_RBAC must be enabled in production".to_string());
+        }
+        if self.agent_binary_path.is_empty() && env_or("AGENT_ARTIFACT_URL", "").is_empty() {
+            problems.push(
+                "AGENT_BINARY_PATH or AGENT_ARTIFACT_URL is required for remote deployments"
+                    .to_string(),
+            );
+        }
+        if job_signing_seed_hex() == DEFAULT_SIGNING_SEED_HEX {
+            problems.push("JOB_SIGNING_PRIVATE_KEY is the lab default".to_string());
+        }
+        if job_signing_public_key_hex() == DEFAULT_SIGNING_PUBLIC_KEY_HEX {
+            problems.push("JOB_SIGNING_PUBLIC_KEY is the lab default".to_string());
+        }
+        if !job_signing_keys_match() {
+            problems.push(
+                "JOB_SIGNING_PUBLIC_KEY does not match JOB_SIGNING_PRIVATE_KEY; agents would reject every job"
+                    .to_string(),
+            );
         }
         if self.token_env.is_empty() {
             problems.push("no enrollment tokens configured".to_string());
@@ -166,15 +201,21 @@ fn apply_config_overrides(config: &mut Config, value: &Value) {
     set_str!(nvd_base_url, "nvd_base_url");
     set_str!(nvd_cache_file, "nvd_cache_file");
     set_str!(bootstrap_user_id, "bootstrap_user_id");
+    set_str!(log_dir, "log_dir");
+    set_str!(agent_binary_path, "agent_binary_path");
     set_bool!(tls, "tls");
     set_bool!(require_api_key, "require_api_key");
     set_bool!(nvd_disabled, "nvd_disabled");
     set_bool!(require_rbac, "require_rbac");
+    set_bool!(allow_remote_deploy, "allow_remote_deploy");
     if let Some(next) = value.get("port").and_then(Value::as_u64) {
         config.port = next.min(u16::MAX as u64) as u16;
     }
     if let Some(next) = value.get("nvd_cache_ttl_s").and_then(Value::as_u64) {
         config.nvd_cache_ttl_s = next;
+    }
+    if let Some(next) = value.get("ssh_timeout_s").and_then(Value::as_u64) {
+        config.ssh_timeout_s = next.clamp(5, 3600);
     }
 }
 
@@ -241,19 +282,22 @@ impl IntoResponse for ApiError {
 
 impl From<rusqlite::Error> for ApiError {
     fn from(value: rusqlite::Error) -> Self {
-        Self::internal(value.to_string())
+        eprintln!("database error: {value}");
+        Self::internal("database operation failed")
     }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(value: anyhow::Error) -> Self {
-        Self::internal(value.to_string())
+        eprintln!("internal error: {value:#}");
+        Self::internal("internal server error")
     }
 }
 
 impl From<serde_json::Error> for ApiError {
     fn from(value: serde_json::Error) -> Self {
-        Self::internal(value.to_string())
+        eprintln!("json error: {value}");
+        Self::internal("invalid JSON request or stored data")
     }
 }
 
@@ -359,7 +403,7 @@ pub fn require_api_key(config: &Config, headers: &HeaderMap) -> ApiResult<()> {
         return Ok(());
     }
     let supplied = header_string(headers, "X-API-Key").unwrap_or_default();
-    if supplied == config.api_key {
+    if constant_time_eq(supplied.as_bytes(), config.api_key.as_bytes()) {
         Ok(())
     } else {
         Err(ApiError::unauthorized("invalid api key"))

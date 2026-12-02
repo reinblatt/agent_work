@@ -1,7 +1,7 @@
 use anyhow::Result;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::env;
@@ -45,8 +45,144 @@ pub fn signing_public_key_hex() -> String {
     env_or("SHIRUDO_ED25519_PUBLIC_KEY", DEFAULT_SIGNING_PUBLIC_KEY_HEX)
 }
 
+/// Job authorisation key. Kept separate from the Shirudo manifest key so the
+/// two capabilities can be rotated independently, while still falling back to
+/// the manifest key for existing deployments.
+pub fn job_signing_seed_hex() -> String {
+    env_or(
+        "JOB_SIGNING_PRIVATE_KEY",
+        &env_or("SHIRUDO_ED25519_PRIVATE_KEY", DEFAULT_SIGNING_SEED_HEX),
+    )
+}
+
+pub fn job_signing_public_key_hex() -> String {
+    env_or(
+        "JOB_SIGNING_PUBLIC_KEY",
+        &env_or("SHIRUDO_ED25519_PUBLIC_KEY", DEFAULT_SIGNING_PUBLIC_KEY_HEX),
+    )
+}
+
+/// Returns the public key that corresponds to the configured signing seed.
+pub fn signing_public_key_from_seed() -> Result<String> {
+    let seed = hex::decode(job_signing_seed_hex())?;
+    let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed)
+        .map_err(|error| anyhow::anyhow!("invalid signing seed: {error}"))?;
+    Ok(hex::encode(key_pair.public_key().as_ref()))
+}
+
+pub fn job_signing_keys_match() -> bool {
+    match signing_public_key_from_seed() {
+        Ok(derived) => constant_time_eq(
+            derived.as_bytes(),
+            job_signing_public_key_hex().as_bytes(),
+        ),
+        Err(_) => false,
+    }
+}
+
 pub fn canonical_bytes(value: &Value) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(value)?)
+}
+
+const JOB_SIGNING_DOMAIN: &[u8] = b"safe-endpoint-job-v1\n";
+
+fn job_payload(job: &Value) -> Result<Vec<u8>> {
+    let mut unsigned = job.clone();
+    if let Some(object) = unsigned.as_object_mut() {
+        object.remove("authorization");
+    }
+    let mut payload = JOB_SIGNING_DOMAIN.to_vec();
+    payload.extend(serde_json::to_vec(&unsigned)?);
+    Ok(payload)
+}
+
+/// Signs a dispatched job so the endpoint can prove the authorisation came
+/// from the control plane and was not modified in transit.
+pub fn sign_job(job: &Value) -> Result<Value> {
+    let seed = hex::decode(job_signing_seed_hex())?;
+    let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed)
+        .map_err(|error| anyhow::anyhow!("invalid signing seed: {error}"))?;
+    let signature = key_pair.sign(&job_payload(job)?);
+    let mut signed = job.clone();
+    match signed.as_object_mut() {
+        Some(object) => {
+            object.insert(
+                "authorization".to_string(),
+                serde_json::json!({
+                    "algorithm": "ed25519",
+                    "signature": hex::encode(signature.as_ref())
+                }),
+            );
+            Ok(signed)
+        }
+        None => Err(anyhow::anyhow!("job must be a JSON object")),
+    }
+}
+
+pub fn verify_job(job: &Value) -> bool {
+    let signature = job
+        .get("authorization")
+        .and_then(|value| value.get("signature"))
+        .and_then(Value::as_str);
+    let signature = match signature.and_then(|value| hex::decode(value).ok()) {
+        Some(value) => value,
+        None => return false,
+    };
+    let public_key = match hex::decode(job_signing_public_key_hex()) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let payload = match job_payload(job) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    UnparsedPublicKey::new(&ED25519, &public_key)
+        .verify(&payload, &signature)
+        .is_ok()
+}
+
+/// Quotes a value for safe use in a POSIX shell script. All user/config
+/// supplied deployment values must go through this before interpolation.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Standard padded base64 encoding, used to ship the agent binary and CA
+/// bundle inside an installer script without depending on an extra crate.
+pub fn base64_encode(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let first = chunk[0] as u32;
+        let second = chunk.get(1).copied().unwrap_or(0) as u32;
+        let third = chunk.get(2).copied().unwrap_or(0) as u32;
+        let combined = (first << 16) | (second << 8) | third;
+        output.push(ALPHABET[((combined >> 18) & 0x3f) as usize] as char);
+        output.push(ALPHABET[((combined >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            output.push(ALPHABET[((combined >> 6) & 0x3f) as usize] as char);
+        } else {
+            output.push('=');
+        }
+        if chunk.len() > 2 {
+            output.push(ALPHABET[(combined & 0x3f) as usize] as char);
+        } else {
+            output.push('=');
+        }
+    }
+    output
+}
+
+pub fn base64_encode_wrapped(input: &[u8], width: usize) -> String {
+    let encoded = base64_encode(input);
+    let width = width.max(4);
+    let mut output = String::with_capacity(encoded.len() + encoded.len() / width + 1);
+    for chunk in encoded.as_bytes().chunks(width) {
+        output.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        output.push('\n');
+    }
+    output
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -193,6 +329,15 @@ mod tests {
         let mut tampered = signed.clone();
         tampered["package"] = Value::String("tampered".to_string());
         assert!(!verify_manifest(&tampered));
+    }
+
+    #[test]
+    fn base64_round_trip() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]

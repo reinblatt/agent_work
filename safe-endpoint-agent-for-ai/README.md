@@ -36,12 +36,14 @@ The generator writes `certs\ca.key`, `certs\ca.crt`, `certs\server.key`, and `ce
 ## Security
 
 - **TLS**: control plane serves HTTPS on host `9443` using `certs\server.crt`, signed by the local lab CA in `certs\ca.crt`.
-- **Operator auth**: `/mcp/*`, `/jobs`, `/agents`, `/audit/log`, `/assets`, `/vulnerabilities`, `/patches`, and approval endpoints require `X-API-Key`.
+- **Operator auth**: `/mcp/*`, `/jobs`, `/agents`, `/audit/log`, `/assets`, `/vulnerabilities`, `/patches`, and approval endpoints require `X-API-Key`. Constant-time comparison prevents timing attacks.
 - **RBAC (optional)**: set `REQUIRE_RBAC=1` to require permissions on protected routes. `X-API-Key` is the bootstrap principal; issued keys use `X-API-Token` or `Authorization: Bearer ...` and combine token scopes with database role permissions.
 - **Agent auth**: enrollment returns a per-agent token; heartbeat, job fetch, and result submission must send `X-Agent-Token`.
+- **Job signing**: dispatched jobs are Ed25519-signed using `JOB_SIGNING_PRIVATE_KEY`; agents verify with `JOB_SIGNING_PUBLIC_KEY`. The lab default keys (`9d61b...` / `d75a...`) are rejected at control-plane startup when `STRICT_SECRETS=1` or `ENV=production`. Job signing and manifest signing use independent key material so they can be rotated separately.
 - **Least exposure**: `/agents` reports agent metadata only; agent tokens are never returned by the API.
 - **Actor attribution**: `/mcp/call` carries caller metadata; audit records human requester, AI agent requester, on-behalf-of human, approver, agent, action, result.
 - **Approval gate**: read-only calls run without separate approval; mutating calls require explicit human approval.
+- **Strict production validation**: set `ENV=production` or `STRICT_SECRETS=1` to enable mandatory checks. The control plane will refuse to start with lab defaults for API keys, signing keys, enrollment tokens, and SSH configuration.
 
 ## Actions
 
@@ -87,7 +89,8 @@ The generator writes `certs\ca.key`, `certs\ca.crt`, `certs\server.key`, and `ce
 
 - Non-secret settings can be supplied with a JSON file via `CONFIG_FILE`; environment variables are applied first and unrecognized keys are ignored.
 - Secrets (`CONTROL_PLANE_API_KEY`, enrollment tokens, NVD/SHIRUDO keys) should come from the environment or a secret manager, not the JSON config file.
-- Relevant environment variables: `REQUIRE_RBAC`, `REQUIRE_API_KEY`, `BOOTSTRAP_USER_ID`, `BACKUP_DIR`, `CONTROL_PLANE_TLS`, `TLS_CERT`, `TLS_KEY`, `CONFIG_FILE`.
+- Relevant environment variables: `REQUIRE_RBAC`, `REQUIRE_API_KEY`, `BOOTSTRAP_USER_ID`, `BACKUP_DIR`, `CONTROL_PLANE_TLS`, `TLS_CERT`, `TLS_KEY`, `CONFIG_FILE`, `ENV`, `STRICT_SECRETS`, `ALLOW_REMOTE_DEPLOY`, `AGENT_BINARY_PATH`, `AGENT_ARTIFACT_URL`, `AGENT_CA_BUNDLE`, `AGENT_ID`, `AGENT_TOKEN`, `AGENT_ROLE`, `SSH_USER`, `SSH_PASSWORD`, `SSH_KEY`, `SSH_KNOWN_HOSTS`, `SSH_TIMEOUT_S`, `JOB_SIGNING_PRIVATE_KEY`, `JOB_SIGNING_PUBLIC_KEY`.
++ Relevant environment variables: `REQUIRE_RBAC`, `REQUIRE_API_KEY`, `BOOTSTRAP_USER_ID`, `BACKUP_DIR`, `CONTROL_PLANE_TLS`, `TLS_CERT`, `TLS_KEY`, `CONFIG_FILE`, `ENV`, `STRICT_SECRETS`, `ALLOW_REMOTE_DEPLOY`, `AGENT_BINARY_PATH`, `AGENT_ARTIFACT_URL`, `AGENT_CA_BUNDLE`, `AGENT_ID`, `AGENT_TOKEN`, `AGENT_ROLE`, `SSH_USER`, `SSH_KEY`, `SSH_KNOWN_HOSTS`, `SSH_TIMEOUT_S`, `JOB_SIGNING_PRIVATE_KEY`, `JOB_SIGNING_PUBLIC_KEY`, `NVD_API_KEY`, `NVD_CACHE_FILE`, `NVD_CACHE_TTL_S`, `NVD_DISABLED`, `SHIRUDO_ED25519_PRIVATE_KEY`, `SHIRUDO_ED25519_PUBLIC_KEY`.
 
 ## Policy
 

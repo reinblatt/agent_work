@@ -8,7 +8,7 @@ use axum::{
     Extension,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use safe_endpoint_shared::{now, sha256_hex};
+use safe_endpoint_shared::{constant_time_eq, now, sha256_hex};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub struct Principal {
     pub id: String,
     pub permissions: HashSet<String>,
+    pub roles: HashSet<String>,
     pub bootstrap: bool,
 }
 
@@ -25,6 +26,18 @@ impl Principal {
         self.bootstrap
             || self.permissions.contains("*")
             || self.permissions.contains(permission)
+    }
+
+    pub fn requester_type(&self) -> &'static str {
+        if self.roles.contains("ai_agent") && !self.bootstrap {
+            "ai_agent"
+        } else {
+            "human"
+        }
+    }
+
+    pub fn is_ai_agent(&self) -> bool {
+        self.requester_type() == "ai_agent"
     }
 }
 
@@ -52,16 +65,29 @@ pub fn permissions_for_user(conn: &Connection, user_id: &str) -> Result<HashSet<
     Ok(permissions)
 }
 
+fn roles_for_user(conn: &Connection, user_id: &str) -> Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT role_id FROM user_roles WHERE user_id = ?1")?;
+    let rows = stmt.query_map(params![user_id], |row| row.get::<_, String>(0))?;
+    let mut roles = HashSet::new();
+    for row in rows {
+        roles.insert(row?);
+    }
+    Ok(roles)
+}
+
 pub fn authenticate(
     conn: &Connection,
     config: &Config,
     headers: &HeaderMap,
 ) -> ApiResult<Principal> {
     let api_key = header_string(headers, "X-API-Key").unwrap_or_default();
-    if !api_key.is_empty() && api_key == config.bootstrap_api_key {
+    if !api_key.is_empty()
+        && constant_time_eq(api_key.as_bytes(), config.bootstrap_api_key.as_bytes())
+    {
         return Ok(Principal {
             id: config.bootstrap_user_id.clone(),
             permissions: HashSet::new(),
+            roles: HashSet::new(),
             bootstrap: true,
         });
     }
@@ -80,21 +106,32 @@ pub fn authenticate(
     }
 
     let token_hash = format!("sha256:{}", sha256_hex(token.as_bytes()));
-    let record: Option<(String, String, Option<f64>, Option<i64>)> = conn
+    let map_record = |row: &rusqlite::Row<'_>| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<f64>>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))
+    };
+    let mut record: Option<(String, String, Option<f64>, Option<i64>)> = conn
         .query_row(
-            "SELECT user_id, scopes, expires_at, is_active FROM api_keys
-             WHERE api_key = ?1 OR api_key = ?2",
-            params![token_hash, token],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                ))
-            },
+            "SELECT user_id, scopes, expires_at, is_active FROM api_keys WHERE api_key = ?1",
+            params![token_hash],
+            map_record,
         )
         .optional()?;
+    if record.is_none() && !config.strict {
+        // Legacy plaintext keys are only accepted outside strict/production
+        // mode so they can be migrated without keeping the fallback forever.
+        record = conn
+            .query_row(
+                "SELECT user_id, scopes, expires_at, is_active FROM api_keys WHERE api_key = ?1",
+                params![token],
+                map_record,
+            )
+            .optional()?;
+    }
     let (user_id, scopes, expires_at, is_active) = record
         .ok_or_else(|| ApiError::unauthorized("invalid api token"))?;
     if is_active.unwrap_or(0) == 0 {
@@ -111,9 +148,12 @@ pub fn authenticate(
         permissions_for_user(conn, &user_id)
             .map_err(|error| ApiError::internal(error.to_string()))?,
     );
+    let roles = roles_for_user(conn, &user_id)
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     Ok(Principal {
         id: user_id,
         permissions,
+        roles,
         bootstrap: false,
     })
 }
@@ -141,6 +181,7 @@ pub fn request_principal(
     Ok(Principal {
         id: config.bootstrap_user_id.clone(),
         permissions: HashSet::new(),
+        roles: HashSet::new(),
         bootstrap: true,
     })
 }
@@ -163,39 +204,58 @@ pub fn required_permission(method: &Method, path: &str) -> Option<&'static str> 
         return None;
     }
     let write = method == Method::POST || method == Method::PUT || method == Method::DELETE;
-    match path {
-        "/agent/jobs/submit" if write => Some("jobs.write"),
-        "/agent/jobs/pending-approvals" => Some("jobs.read"),
-        "/jobs" => Some("jobs.read"),
-        "/mcp/tools" => Some("mcp.call"),
-        "/mcp/call" if write => Some("mcp.call"),
-        "/mcp/result" => Some("jobs.read"),
-        "/assets" => Some("agents.read"),
-        "/agents" => Some("agents.read"),
-        "/vulnerabilities" => Some("vulnerabilities.read"),
-        "/vulnerabilities/refresh" if write => Some("vulnerabilities.write"),
-        "/patches" if !write => Some("patches.read"),
-        "/patches" if write => Some("patches.write"),
-        "/audit/log" => Some("audit.read"),
-        "/users" if !write => Some("users.read"),
-        "/users" if write => Some("users.write"),
-        "/roles" if !write => Some("users.read"),
-        "/roles" if write => Some("users.write"),
-        "/organizations" if !write => Some("users.read"),
-        "/organizations" if write => Some("users.write"),
-        "/deployments" if !write => Some("deployments.read"),
-        "/deployments" if write => Some("deployments.write"),
-        "/deployments/{target_id}" if write => Some("deployments.write"),
-        "/metrics" => Some("audit.read"),
-        "/backup" if write => Some("users.write"),
-        "/restore" if write => Some("users.write"),
-        _ if path.starts_with("/agent/jobs/") && path.ends_with("/approve") => Some("jobs.approve"),
-        _ if path.starts_with("/assets/") && !write => Some("agents.read"),
-        _ if path.starts_with("/patches/") && write => Some("patches.write"),
-        _ if path.starts_with("/shirudo/") && !write => Some("patches.read"),
-        _ if path.starts_with("/shirudo/") && write => Some("patches.write"),
-        _ => None,
+    if path.starts_with("/agent/jobs/") && path.ends_with("/approve") {
+        return Some("jobs.approve");
     }
+    if path == "/agent/jobs/submit" {
+        return Some("jobs.write");
+    }
+    if path == "/agent/jobs/pending-approvals" || path.starts_with("/mcp/result") {
+        return Some("jobs.read");
+    }
+    if path == "/jobs" {
+        return Some("jobs.read");
+    }
+    if path.starts_with("/mcp") {
+        return Some("mcp.call");
+    }
+    if path.starts_with("/assets") || path == "/agents" {
+        return Some("agents.read");
+    }
+    if path.starts_with("/vulnerabilities") {
+        return Some(if write {
+            "vulnerabilities.write"
+        } else {
+            "vulnerabilities.read"
+        });
+    }
+    if path.starts_with("/patches") || path.starts_with("/shirudo") {
+        return Some(if write {
+            "patches.write"
+        } else {
+            "patches.read"
+        });
+    }
+    if path.starts_with("/users") || path.starts_with("/roles") || path.starts_with("/organizations")
+    {
+        return Some(if write { "users.write" } else { "users.read" });
+    }
+    if path.starts_with("/deployments") {
+        return Some(if write {
+            "deployments.write"
+        } else {
+            "deployments.read"
+        });
+    }
+    if path == "/audit/log" || path == "/metrics" {
+        return Some("audit.read");
+    }
+    if path == "/backup" || path == "/restore" {
+        return Some("users.write");
+    }
+    // Default to a privileged permission rather than silently allowing an
+    // unmapped route when RBAC is enabled.
+    Some("admin")
 }
 
 pub async fn rbac_middleware(
@@ -263,6 +323,7 @@ mod tests {
         let principal = Principal {
             id: "test".to_string(),
             permissions,
+            roles: HashSet::new(),
             bootstrap: false,
         };
         assert!(principal.has("jobs.read"));
@@ -273,6 +334,7 @@ mod tests {
         let wildcard = Principal {
             id: "test".to_string(),
             permissions: HashSet::from(["*".to_string()]),
+            roles: HashSet::new(),
             bootstrap: false,
         };
         assert!(wildcard.has("anything"));

@@ -717,10 +717,20 @@ fn render_vulnerabilities(data: &HashMap<String, Value>) -> String {
         html.push_str(&format!("<div class=\"grid\">{}</div>", by_asset));
     }
     let patches = items(data_value(data, "patches"), &["patches"], "patch_id");
+    let jobs = items(data_value(data, "jobs"), &["jobs"], "id");
     let patch_rows = patches
         .iter()
         .map(|patch| {
             let id = raw(patch, &["patch_id"]);
+            let rollback_job = jobs
+                .iter()
+                .find(|job| {
+                    raw(job, &["action"]) == "apply_patch"
+                        && raw(job, &["patch_id"]) == id
+                        && raw(job, &["status"]) == "completed"
+                })
+                .map(|job| raw(job, &["id"]))
+                .unwrap_or_default();
             vec![
                 cell(patch, &["patch_id"]),
                 cell(patch, &["cve_id"]),
@@ -729,9 +739,10 @@ fn render_vulnerabilities(data: &HashMap<String, Value>) -> String {
                 cell(patch, &["reboot_required"]),
                 cell(patch, &["package"]),
                 format!(
-                    "<button class=\"btn small\" data-action=\"apply\" data-id=\"{}\">Apply</button> <button class=\"btn small\" data-action=\"rollback\" data-id=\"{}\">Rollback</button>",
+                    "<button class=\"btn small\" data-action=\"apply\" data-id=\"{}\">Apply</button> <button class=\"btn small\" data-action=\"rollback\" data-id=\"{}\" data-extra=\"{}\">Rollback</button>",
                     esc(&id),
-                    esc(&id)
+                    esc(&id),
+                    esc(&rollback_job)
                 ),
             ]
         })

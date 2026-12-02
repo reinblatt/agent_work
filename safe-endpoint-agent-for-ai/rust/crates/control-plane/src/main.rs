@@ -29,6 +29,7 @@ async fn fallback() -> ApiError {
 async fn main() -> anyhow::Result<()> {
     let config = Config::load();
     config.validate()?;
+    logging::init_logger(&config)?;
     let conn = db::open_and_init(&config.db_path)?;
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
