@@ -1,4 +1,5 @@
 use crate::app::{header_string, require_api_key, ApiError, ApiResult, AppState, Config};
+use crate::db::audit;
 use anyhow::Result;
 use axum::{
     extract::{Request, State},
@@ -9,7 +10,7 @@ use axum::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use safe_endpoint_shared::{now, sha256_hex};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -76,6 +77,7 @@ pub fn authenticate(
         .or(bearer)
         .unwrap_or_default();
     if token.is_empty() {
+        audit_failure(conn, "auth_missing_credentials");
         return Err(ApiError::unauthorized("authentication required"));
     }
 
@@ -127,6 +129,11 @@ pub fn require_permission(principal: &Principal, permission: &str) -> ApiResult<
             permission
         )))
     }
+}
+
+pub fn audit_failure(conn: &Connection, event: &str) {
+    let details = json!({"event": event});
+    let _ = audit(conn, event, &details);
 }
 
 pub fn request_principal(

@@ -12,6 +12,7 @@ use safe_endpoint_shared::{
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_API_KEY: &str = "operator-api-key-12345";
 
@@ -33,6 +34,7 @@ pub struct Config {
     pub require_rbac: bool,
     pub bootstrap_api_key: String,
     pub bootstrap_user_id: String,
+    pub log_dir: String,
 }
 
 impl Config {
@@ -83,6 +85,7 @@ impl Config {
             require_rbac: env_or("REQUIRE_RBAC", "0") == "1",
             bootstrap_api_key: env_or("CONTROL_PLANE_API_KEY", DEFAULT_API_KEY),
             bootstrap_user_id: env_or("BOOTSTRAP_USER_ID", "bootstrap-admin"),
+            log_dir: env_or("LOG_DIR", "/app/control-plane/logs"),
         };
         if let Ok(path) = std::env::var("CONFIG_FILE") {
             if let Ok(contents) = std::fs::read_to_string(&path) {

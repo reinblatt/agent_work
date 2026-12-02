@@ -187,6 +187,11 @@ CREATE TABLE IF NOT EXISTS deployments (
     completed_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_deployments_target ON deployments(target_id, created_at);
+CREATE TABLE IF NOT EXISTS rate_limits (
+    key TEXT PRIMARY KEY,
+    hits INTEGER NOT NULL,
+    window_start REAL NOT NULL
+);
 ";
 
 fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {

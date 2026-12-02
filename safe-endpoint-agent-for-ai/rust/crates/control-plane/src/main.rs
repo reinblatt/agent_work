@@ -18,11 +18,33 @@ use app::{ApiError, AppState, Config};
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::{middleware, Router};
+use logging::{init_logger, request_log};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 async fn fallback() -> ApiError {
     ApiError::not_found("not found")
+}
+
+pub async fn correlation_id_middleware(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let correlation_id = logging::new_correlation_id();
+    let method = request.method().to_string();
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    let status = response.status().as_u16();
+    request_log(&state.config, logging::RequestLog {
+        method,
+        path,
+        status,
+        duration_ms: 0,
+        correlation_id,
+        agent_id: None,
+    });
+    response
 }
 
 #[tokio::main]
@@ -104,6 +126,10 @@ async fn main() -> anyhow::Result<()> {
             rbac::rbac_middleware,
         ))
         .layer(middleware::from_fn(hardening::rate_limit))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            correlation_id_middleware,
+        ))
         .layer(middleware::from_fn(hardening::security_headers))
         .with_state(state);
     let address = SocketAddr::from(([0, 0, 0, 0], config.port));
