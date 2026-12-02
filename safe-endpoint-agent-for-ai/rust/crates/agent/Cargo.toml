@@ -1,0 +1,16 @@
+[package]
+name = "safe-endpoint-agent"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "agent"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+safe-endpoint-shared.workspace = true

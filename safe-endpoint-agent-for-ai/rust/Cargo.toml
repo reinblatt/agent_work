@@ -1,0 +1,30 @@
+[workspace]
+members = [
+    "crates/shared",
+    "crates/control-plane",
+    "crates/agent",
+    "crates/certgen",
+    "crates/console",
+    "crates/test-runner",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8.9"
+axum-server = { version = "0.9.2", features = ["tls-rustls-ring"] }
+hex = "0.4"
+hmac = "0.12"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+ring = "0.17"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+safe-endpoint-shared = { path = "crates/shared" }

@@ -1,0 +1,36 @@
+FROM rust:1.97-slim AS builder
+WORKDIR /build
+COPY rust/ ./
+RUN cargo build --release --locked -p safe-endpoint-agent
+
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y \
+    nginx \
+    curl \
+    ca-certificates \
+    util-linux \
+    procps \
+    iproute2 \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /opt/lab-packages \
+    /tmp/labpkg-v1/DEBIAN \
+    /tmp/labpkg-v1/usr/local/share/safe-endpoint-agent-lab \
+    /tmp/labpkg-v2/DEBIAN \
+    /tmp/labpkg-v2/usr/local/share/safe-endpoint-agent-lab \
+    && printf 'Package: safe-endpoint-lab-patch\nVersion: 1.0\nArchitecture: all\nMaintainer: Lab <lab@example.invalid>\nDescription: Versioned lab package for patch and rollback tests\n' > /tmp/labpkg-v1/DEBIAN/control \
+    && printf '1.0\n' > /tmp/labpkg-v1/usr/local/share/safe-endpoint-agent-lab/version.txt \
+    && printf 'Package: safe-endpoint-lab-patch\nVersion: 2.0\nArchitecture: all\nMaintainer: Lab <lab@example.invalid>\nDescription: Versioned lab package for patch and rollback tests\n' > /tmp/labpkg-v2/DEBIAN/control \
+    && printf '2.0\n' > /tmp/labpkg-v2/usr/local/share/safe-endpoint-agent-lab/version.txt \
+    && dpkg-deb --build --root-owner-group /tmp/labpkg-v1 /opt/lab-packages/safe-endpoint-lab-patch_1.0_all.deb \
+    && dpkg-deb --build --root-owner-group /tmp/labpkg-v2 /opt/lab-packages/safe-endpoint-lab-patch_2.0_all.deb \
+    && apt-get install -y /opt/lab-packages/safe-endpoint-lab-patch_1.0_all.deb
+WORKDIR /app
+RUN mkdir -p /app/logs /tmp/safe-endpoint-agent
+COPY --from=builder /build/target/release/agent /app/agent
+ENV ENV=staging
+ENV ENROLLMENT_TOKEN=test-token-12345
+ENV CONTROL_PLANE_URL=https://controlplane:8443
+ENV REQUESTS_CA_BUNDLE=/app/certs/ca.crt
+ENV PATCH_MODE=real
+ENV PATCH_TARGET_PACKAGE=safe-endpoint-lab-patch
+CMD ["sh", "-c", "nginx && exec /app/agent"]

@@ -1,0 +1,10 @@
+FROM rust:1.97-slim AS builder
+WORKDIR /build
+COPY rust/ ./
+RUN cargo build --release --locked -p safe-endpoint-test-runner
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app/test-runner
+COPY --from=builder /build/target/release/test-runner /app/test-runner/test-runner
+ENTRYPOINT ["/app/test-runner/test-runner"]

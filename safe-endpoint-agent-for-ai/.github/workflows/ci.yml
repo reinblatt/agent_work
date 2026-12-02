@@ -1,0 +1,73 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  COMPPOSE: rust/docker-compose-linux.yml
+
+jobs:
+  fmt:
+    name: cargo fmt --check (scoped)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - name: fmt --check (workspace)
+        working-directory: rust
+        run: cargo fmt --check --workspace --locked
+
+      - name: fmt --check (per-crate, scoped)
+        working-directory: rust
+        run: |
+          for c in crates/shared crates/control-plane crates/agent crates/certgen crates/console crates/test-runner; do
+            (cd "$c" && cargo fmt --check --locked) || (echo "fmt drift in $c" && exit 1)
+          done
+
+  clippy:
+    name: cargo clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: clippy --workspace --locked
+        working-directory: rust
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
+  test:
+    name: cargo test --workspace --locked
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+
+      - name: test --workspace --locked
+        working-directory: rust
+        run: cargo test --workspace --locked
+
+  acceptance:
+    name: docker acceptance
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy, test]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: verify
+        run: pwsh -File rust/verify.ps1

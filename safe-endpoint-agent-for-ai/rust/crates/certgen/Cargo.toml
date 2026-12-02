@@ -1,0 +1,13 @@
+[package]
+name = "safe-endpoint-certgen"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "certgen"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+rcgen = "0.13"
+time = "0.3"

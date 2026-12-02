@@ -1,0 +1,109 @@
+services:
+  controlplane:
+    build:
+      context: ..
+      dockerfile: rust/Dockerfile.controlplane
+    ports:
+      - "9443:8443"
+    environment:
+      - ENV=staging
+      - ENROLLMENT_TOKENS=staging:test-token-12345,staging:staging-token-12345,production:prod-token-12345,rollback:rollback-token-12345
+      - CONTROL_PLANE_DB=/app/control-plane/data/controlplane.db
+      - CONTROL_PLANE_API_KEY=operator-api-key-12345
+      - REQUIRE_API_KEY=1
+      - REQUIRE_RBAC=0
+      - BOOTSTRAP_USER_ID=bootstrap-admin
+      - BACKUP_DIR=/app/control-plane/data/backups
+      - CONFIG_FILE=${CONFIG_FILE:-}
+      - CONTROL_PLANE_TLS=1
+      - CONTROL_PLANE_PORT=8443
+      - TLS_CERT=/app/certs/server.crt
+      - TLS_KEY=/app/certs/server.key
+      - STATIC_DIR=/app/static
+      - NVD_API_KEY=${NVD_API_KEY:-}
+      - NVD_CACHE_FILE=/app/control-plane/data/nvd-cache.json
+      - NVD_CACHE_TTL_S=86400
+      - NVD_DISABLED=0
+      - SHIRUDO_ED25519_PRIVATE_KEY=${SHIRUDO_ED25519_PRIVATE_KEY:-9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60}
+      - SHIRUDO_ED25519_PUBLIC_KEY=${SHIRUDO_ED25519_PUBLIC_KEY:-d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a}
+    volumes:
+      - controlplane-rust-data:/app/control-plane/data
+      - ../certs:/app/certs:ro
+    restart: "no"
+
+  agent-linux:
+    build:
+      context: ..
+      dockerfile: rust/Dockerfile.agent
+    depends_on:
+      - controlplane
+    environment:
+      - ENV=staging
+      - AGENT_ROLE=staging
+      - ENROLLMENT_TOKEN=test-token-12345
+      - CONTROL_PLANE_URL=https://controlplane:8443
+      - REQUESTS_CA_BUNDLE=/app/certs/ca.crt
+      - PATCH_MODE=real
+      - PATCH_TARGET_PACKAGE=safe-endpoint-lab-patch
+      - SHIRUDO_ED25519_PUBLIC_KEY=${SHIRUDO_ED25519_PUBLIC_KEY:-d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a}
+    volumes:
+      - ../certs:/app/certs:ro
+    restart: "no"
+
+  agent-prod:
+    build:
+      context: ..
+      dockerfile: rust/Dockerfile.agent
+    depends_on:
+      - controlplane
+    environment:
+      - ENV=production
+      - AGENT_ROLE=production
+      - ENROLLMENT_TOKEN=prod-token-12345
+      - CONTROL_PLANE_URL=https://controlplane:8443
+      - REQUESTS_CA_BUNDLE=/app/certs/ca.crt
+      - PATCH_MODE=real
+      - PATCH_TARGET_PACKAGE=safe-endpoint-lab-patch
+      - SHIRUDO_ED25519_PUBLIC_KEY=${SHIRUDO_ED25519_PUBLIC_KEY:-d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a}
+    volumes:
+      - ../certs:/app/certs:ro
+    restart: "no"
+
+  agent-rollback:
+    build:
+      context: ..
+      dockerfile: rust/Dockerfile.agent
+    depends_on:
+      - controlplane
+    environment:
+      - ENV=staging
+      - AGENT_ROLE=rollback
+      - ENROLLMENT_TOKEN=rollback-token-12345
+      - CONTROL_PLANE_URL=https://controlplane:8443
+      - REQUESTS_CA_BUNDLE=/app/certs/ca.crt
+      - PATCH_MODE=real
+      - PATCH_TARGET_PACKAGE=safe-endpoint-lab-patch
+      - PATCH_INJECT_FAILURE=1
+      - SHIRUDO_ED25519_PUBLIC_KEY=${SHIRUDO_ED25519_PUBLIC_KEY:-d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a}
+    volumes:
+      - ../certs:/app/certs:ro
+    restart: "no"
+
+  test-runner:
+    build:
+      context: ..
+      dockerfile: rust/Dockerfile.test-runner
+    profiles:
+      - test
+    depends_on:
+      - controlplane
+    environment:
+      - CONTROL_PLANE_URL=https://controlplane:8443
+      - SMOKE_CA_BUNDLE=/app/certs/ca.crt
+      - CONTROL_PLANE_API_KEY=operator-api-key-12345
+    volumes:
+      - ../certs:/app/certs:ro
+    restart: "no"
+
+volumes:
+  controlplane-rust-data:

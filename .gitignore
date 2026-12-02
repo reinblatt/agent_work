@@ -1,0 +1,20 @@
+# Rust build output
+**/target/
+**/*.rs.bk
+
+# Local run artifacts / databases / logs
+safe-endpoint-agent-for-ai/logs/
+*.db
+*.db-wal
+*.db-shm
+
+# Private keys and generated PKI material must never be committed
+*.key
+**/certs/*.pem
+**/certs/*.crt
+!**/certs/*.pub
+
+# Local env / secrets
+.env
+.env.*
+!.env.example
