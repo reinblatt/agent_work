@@ -1,6 +1,8 @@
 use axum::{
     extract::{ConnectInfo, Request},
-    http::{header, HeaderValue, StatusCode},
+    http::header::{
+        self, HeaderValue, RETRY_AFTER,
+    },
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -18,9 +20,31 @@ struct Window {
     count: u32,
 }
 
-static LIMITER: LazyLock<Mutex<HashMap<String, Window>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static LIMITER: LazyLock<Mutex<HashMap<String, Window>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Persist rate limit state to disk so it survives restarts.
+fn persist_rate_limit_state() {
+    let state_map: HashMap<String, u32> = LIMITER
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.count))
+        .collect();
+    drop(LIMITER.lock().unwrap()); // release lock before writing
+    if state_map.is_empty() {
+        return;
+    }
+    if let Some(parent) = std::path::Path::new("/app/control-plane/data").parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(data) = serde_json::to_string(&state_map) {
+        let _ = std::fs::write("/app/control-plane/data/rate_limit_state.json", data);
+    }
+}
+
+/// Security headers middleware.
 pub async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -36,7 +60,7 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
             "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
              style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
              connect-src 'self'; object-src 'none'; base-uri 'none'; \
-             frame-ancestors 'none'; form-action 'self'",
+             frame-ancestors 'none'; form-action 'self';",
         ),
     );
     headers.insert(
@@ -48,14 +72,16 @@ pub async fn security_headers(request: Request, next: Next) -> Response {
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
     headers.insert("cache-control", HeaderValue::from_static("no-store"));
+
+    // Persist rate limit state every request
+    persist_rate_limit_state();
+
     response
 }
 
+/// Check if a rate limit key is within its window.
 fn within_limit(key: String, limit: u32) -> bool {
-    let mut windows = match LIMITER.lock() {
-        Ok(windows) => windows,
-        Err(_) => return true,
-    };
+    let mut windows = LIMITER.lock().unwrap();
     let now = Instant::now();
     if windows.len() > 10_000 {
         windows.retain(|_, window| now.duration_since(window.started) < WINDOW);
@@ -72,6 +98,7 @@ fn within_limit(key: String, limit: u32) -> bool {
     window.count <= limit
 }
 
+/// Rate limit middleware.
 pub async fn rate_limit(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     if path == "/health" || path.starts_with("/health/") || path == "/metrics" {
@@ -88,10 +115,13 @@ pub async fn rate_limit(request: Request, next: Next) -> Response {
         ("general", GENERAL_LIMIT)
     };
     if within_limit(format!("{}:{}", bucket, client), limit) {
+        // Persist state after allowing the request
+        persist_rate_limit_state();
         next.run(request).await
     } else {
+        persist_rate_limit_state();
         (
-            StatusCode::TOO_MANY_REQUESTS,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, HeaderValue::from_static("60"))],
             "rate limit exceeded",
         )

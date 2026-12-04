@@ -19,7 +19,7 @@ use axum::{
     Extension, Json,
 };
 use rusqlite::{params, Connection, OptionalExtension, Result as SqliteResult, Row};
-use safe_endpoint_shared::{constant_time_eq, now, random_hex, sha256_hex};
+use safe_endpoint_shared::{constant_time_eq, now, random_hex, sha256_hex, sign_job};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -531,6 +531,8 @@ pub async fn agent_jobs(
                     .unwrap_or(Value::Null),
             );
         }
+        *job = sign_job(job)
+            .map_err(|error| ApiError::internal(format!("unable to sign job: {error}")))?;
     }
     Ok(Json(Value::Array(jobs)))
 }
@@ -538,12 +540,24 @@ pub async fn agent_jobs(
 pub async fn submit_job(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    principal: Option<Extension<Principal>>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    require_api_key(&state.config, &headers)?;
+    let principal = request_principal(&state.config, &headers, principal)?;
     let data = parse_body(body)?;
+
+    // Generate or extract correlation ID for this request
+    let correlation_id = headers
+        .get("X-Correlation-Id")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| safe_endpoint_shared::random_hex(16));
+
     let action = get_truthy_string(&data, "action")
         .ok_or_else(|| ApiError::bad_request("action required"))?;
+    if tools::find_tool(&action).is_none() {
+        return Err(ApiError::bad_request("unknown tool"));
+    }
     let mut arguments = data
         .get("payload")
         .or_else(|| data.get("arguments"))
@@ -556,11 +570,30 @@ pub async fn submit_job(
     if let Some(asset_id) = get_truthy_string(&data, "asset_id") {
         arguments.insert("asset_id".to_string(), Value::String(asset_id));
     }
-    let actor = actor_fields(&data, "human", "operator");
+    let mut actor = actor_fields(&data, "human", &principal.id);
+    if !principal.bootstrap {
+        actor.requester_type = principal.requester_type().to_string();
+        actor.requested_by = principal.id.clone();
+    }
     let source = actor.source.clone();
     let conn = db_lock(&state)?;
+
+    // Queue the tool with actor metadata that includes the correlation ID
     let queued = queue_tool(&conn, &action, &mut arguments, &actor, &source)?
         .ok_or_else(|| ApiError::bad_request("agent not enrolled"))?;
+
+    // Log the job submission with correlation ID
+    audit(
+        &*conn,
+        "job_submitted",
+        &json!({
+            "job_id": queued.get("job_id"),
+            "status": queued.get("status"),
+            "action": queued.get("action"),
+            "correlation_id": correlation_id
+        }),
+    )?;
+
     Ok(Json(queued))
 }
 
@@ -572,10 +605,18 @@ pub async fn approve_job(
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let principal = request_principal(&state.config, &headers, principal)?;
+
+    // Generate or extract correlation ID for this request
+    let correlation_id = headers
+        .get("X-Correlation-Id")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| safe_endpoint_shared::random_hex(16));
+
     require_permission(&principal, "jobs.approve")?;
     let data = parse_body(body)?;
     let mut actor = actor_fields(&data, "human", &principal.id);
-    if actor.requester_type == "ai_agent" {
+    if principal.is_ai_agent() || actor.requester_type == "ai_agent" {
         return Err(ApiError::forbidden(
             "AI agents cannot approve mutating actions",
         ));
@@ -583,6 +624,9 @@ pub async fn approve_job(
     // The authenticated principal is the canonical approver. Caller-supplied
     // names are never trusted for attribution.
     actor.requested_by = principal.id.clone();
+    if !principal.bootstrap {
+        actor.requester_type = principal.requester_type().to_string();
+    }
     let conn = db_lock(&state)?;
     let meta = job_meta(&conn, &job_id)?
         .ok_or_else(|| ApiError::not_found("job not found"))?;
@@ -612,7 +656,15 @@ pub async fn approve_job(
     );
     details.insert("action".to_string(), Value::String(meta.action.clone()));
     merge_json(&mut details, job_meta_actor_fields(&meta));
-    audit(&conn, "job_approved", &Value::Object(details))?;
+    audit(
+        &*conn,
+        "job_approved",
+        &json!({
+            "job_id": job_id,
+            "approver": actor.requested_by,
+            "correlation_id": correlation_id
+        }),
+    )?;
     Ok(Json(json!({
         "job_id": job_id,
         "status": "approved",
@@ -652,7 +704,16 @@ pub async fn job_result(
     if !agent_authorized(&conn, &headers, meta.agent_id.as_deref())? {
         return Err(ApiError::unauthorized("invalid agent token"));
     }
+    if meta.status != "dispatched" && meta.status != "approved" {
+        return Err(ApiError::conflict("job is not awaiting a result"));
+    }
     let status = string_or(data.get("status"), "completed");
+    if !matches!(
+        status.as_str(),
+        "completed" | "success" | "failed" | "refused" | "rolled_back" | "ok"
+    ) {
+        return Err(ApiError::bad_request("unsupported job result status"));
+    }
     let result = data.get("result").cloned().unwrap_or(json!({}));
     let result_json = serde_json::to_string(&result)?;
     conn.execute(
@@ -773,6 +834,12 @@ pub async fn mcp_call(
         }
     }
     let mut actor = actor_fields(&data, "ai_agent", "mcp-client");
+    // With RBAC enabled the authenticated identity decides whether this is an
+    // AI agent; a caller cannot downgrade itself to "human" in the body.
+    if !principal.bootstrap {
+        actor.requester_type = principal.requester_type().to_string();
+        actor.requested_by = principal.id.clone();
+    }
     actor.source = get_truthy_string(&data, "source").unwrap_or_else(|| "mcp".to_string());
     match tool_name.as_str() {
         "assess_vulnerabilities" => {
@@ -859,36 +926,64 @@ pub async fn mcp_call(
             {
                 let job_id = map_truthy_string(&arguments, "job_id").unwrap_or_default();
                 if !job_id.is_empty() {
-                    let source_job: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                    let source_job: Option<(String, Option<String>, Option<String>, Option<String>, Option<String>)> = conn
                         .query_row(
-                            "SELECT result, patch_id, cve_id FROM jobs WHERE id = ?1",
+                            "SELECT status, result, patch_id, agent_id, cve_id FROM jobs WHERE id = ?1",
                             params![job_id],
                             |row| {
                                 Ok((
                                     row.get(0)?,
                                     row.get(1)?,
                                     row.get(2)?,
+                                    row.get(3)?,
+                                    row.get(4)?,
                                 ))
                             },
                         )
                         .optional()?;
-                    if let Some((result, patch_id, cve_id)) = source_job {
-                        let result = crate::app::json_load_str(result.as_deref(), json!({}));
-                        arguments.insert(
-                            "snapshot".to_string(),
-                            result.get("snapshot").cloned().unwrap_or(json!({})),
-                        );
-                        if let Some(patch_id) = patch_id.filter(|value| !value.is_empty()) {
-                            setdefault_string(&mut arguments, "patch_id", patch_id);
-                        }
-                        if let Some(cve_id) = cve_id.filter(|value| !value.is_empty()) {
-                            setdefault_string(&mut arguments, "cve_id", cve_id);
-                        }
+                    let (status, result, patch_id, agent_id, cve_id) =
+                        source_job.ok_or_else(|| ApiError::not_found("source job not found"))?;
+                    if status != "completed" && status != "success" {
+                        return Err(ApiError::conflict(
+                            "source job did not complete successfully",
+                        ));
+                    }
+                    let requested_patch = map_truthy_string(&arguments, "patch_id").unwrap_or_default();
+                    if !requested_patch.is_empty() && patch_id.as_deref() != Some(requested_patch.as_str()) {
+                        return Err(ApiError::bad_request(
+                            "source job does not apply to this patch",
+                        ));
+                    }
+                    let requested_asset = map_truthy_string(&arguments, "asset_id")
+                        .or(agent_id.clone())
+                        .unwrap_or_default();
+                    if !requested_asset.is_empty() && agent_id.as_deref() != Some(requested_asset.as_str()) {
+                        return Err(ApiError::bad_request(
+                            "source job does not belong to this asset",
+                        ));
+                    }
+                    let result = crate::app::json_load_str(result.as_deref(), json!({}));
+                    let snapshot = result.get("snapshot").cloned().unwrap_or(json!({}));
+                    if snapshot.as_object().map(|map| map.is_empty()).unwrap_or(true) {
+                        return Err(ApiError::bad_request("source job has no rollback snapshot"));
+                    }
+                    arguments.insert("snapshot".to_string(), snapshot);
+                    if let Some(patch_id) = patch_id.filter(|value| !value.is_empty()) {
+                        setdefault_string(&mut arguments, "patch_id", patch_id);
+                    }
+                    if let Some(cve_id) = cve_id.filter(|value| !value.is_empty()) {
+                        setdefault_string(&mut arguments, "cve_id", cve_id);
                     }
                 }
             }
-            if !arguments.contains_key("snapshot") {
-                arguments.insert("snapshot".to_string(), json!({}));
+            if !arguments
+                .get("snapshot")
+                .map(truthy)
+                .unwrap_or(false)
+            {
+                return Err(ApiError::bad_request(
+                    "a completed source job or snapshot is required for rollback",
+                ));
             }
             let queued = queue_tool(&conn, &tool_name, &mut arguments, &actor, "mcp")?
                 .ok_or_else(|| ApiError::bad_request("agent not enrolled"))?;
@@ -1202,7 +1297,7 @@ pub async fn patch_rollback(
         "asset_id".to_string(),
         Value::String(get_truthy_string(&data, "asset_id").unwrap_or_default()),
     );
-    arguments.insert("patch_id".to_string(), Value::String(patch_id));
+    arguments.insert("patch_id".to_string(), Value::String(patch_id.clone()));
     let job_id = get_truthy_string(&data, "job_id").unwrap_or_default();
     arguments.insert("job_id".to_string(), Value::String(job_id.clone()));
     let mut snapshot = data
@@ -1211,17 +1306,47 @@ pub async fn patch_rollback(
         .cloned()
         .unwrap_or(json!({}));
     if snapshot.as_object().map(|map| map.is_empty()).unwrap_or(true) && !job_id.is_empty() {
-        let result: Option<Option<String>> = conn
+        let source: Option<(String, Option<String>, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT result FROM jobs WHERE id = ?1",
+                "SELECT status, result, patch_id, agent_id FROM jobs WHERE id = ?1",
                 params![job_id],
-                |row| row.get(0),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                },
             )
             .optional()?;
-        if let Some(result) = result.flatten() {
+        let (source_status, result, source_patch, source_agent) =
+            source.ok_or_else(|| ApiError::not_found("source job not found"))?;
+        if source_status != "completed" && source_status != "success" {
+            return Err(ApiError::conflict(
+                "source job did not complete successfully",
+            ));
+        }
+        if source_patch.as_deref() != Some(patch_id.as_str()) {
+            return Err(ApiError::bad_request(
+                "source job does not apply to this patch",
+            ));
+        }
+        let requested_asset = get_truthy_string(&data, "asset_id").unwrap_or_default();
+        if !requested_asset.is_empty() && source_agent.as_deref() != Some(requested_asset.as_str()) {
+            return Err(ApiError::bad_request(
+                "source job does not belong to this asset",
+            ));
+        }
+        if let Some(result) = result {
             let result = crate::app::json_load_str(Some(&result), json!({}));
             snapshot = result.get("snapshot").cloned().unwrap_or(json!({}));
         }
+    }
+    if snapshot.as_object().map(|map| map.is_empty()).unwrap_or(true) {
+        return Err(ApiError::bad_request(
+            "a completed source job or snapshot is required for rollback",
+        ));
     }
     arguments.insert("snapshot".to_string(), snapshot);
     let queued = queue_tool(&conn, "rollback_patch", &mut arguments, &actor, "console")?

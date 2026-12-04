@@ -4,6 +4,7 @@ RUN cargo install wasm-bindgen-cli --version 0.2.106 --locked
 WORKDIR /build
 COPY rust/ ./
 RUN cargo build --release --locked -p safe-endpoint-controlplane
+RUN cargo build --release --locked -p safe-endpoint-agent
 RUN cargo build --release --locked --target wasm32-unknown-unknown -p safe-endpoint-console
 RUN mkdir -p /console-dist && wasm-bindgen --target web --out-dir /console-dist target/wasm32-unknown-unknown/release/safe_endpoint_console.wasm
 
@@ -11,6 +12,7 @@ FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/control-plane
 COPY --from=builder /build/target/release/controlplane /app/control-plane/controlplane
+COPY --from=builder /build/target/release/agent /app/agent
 COPY --from=builder /console-dist /app/static
 ENV CONTROL_PLANE_PORT=8443
 ENV CONTROL_PLANE_TLS=1
@@ -20,5 +22,7 @@ ENV CONTROL_PLANE_DB=/app/control-plane/data/controlplane.db
 ENV CONTROL_PLANE_API_KEY=operator-api-key-12345
 ENV REQUIRE_API_KEY=1
 ENV STATIC_DIR=/app/static
+ENV AGENT_BINARY_PATH=/app/agent
+ENV AGENT_CA_BUNDLE=/app/certs/ca.crt
 EXPOSE 8443
 CMD ["/app/control-plane/controlplane"]

@@ -189,6 +189,7 @@ pub async fn refresh(config: &Config) -> Result<RefreshOutcome> {
             ..RefreshOutcome::default()
         });
     }
+    validate_egress_url(&config.nvd_base_url).map_err(anyhow::Error::msg)?;
     let api_key = env_or("NVD_API_KEY", "");
     let fetch = async {
         let client = Client::builder()
@@ -206,7 +207,6 @@ pub async fn refresh(config: &Config) -> Result<RefreshOutcome> {
                 .and_then(|entry| entry.get("timestamp"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
-            validate_egress_url(base)?;
             let items = if timestamp > 0.0
                 && current - timestamp < config.nvd_cache_ttl_s as f64
             {

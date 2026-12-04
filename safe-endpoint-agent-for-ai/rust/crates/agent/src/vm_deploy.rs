@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use safe_endpoint_shared::shell_quote;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
@@ -7,11 +8,12 @@ use std::process::{Command, Stdio};
 
 pub fn installer_script(control_plane_url: &str, enrollment_token: &str, agent_id: &str) -> String {
     format!(
-        "#!/bin/sh\nset -eu\n\
+        "#!/bin/sh\nset -eu\numask 077\n\
 mkdir -p /etc/safe-endpoint /opt/safe-endpoint\n\
-printf 'CONTROL_PLANE_URL=%s\\nENROLLMENT_TOKEN=%s\\nAGENT_ID=%s\\n' '{url}' '{token}' '{id}' \\\n  > /etc/safe-endpoint/agent.env\n\
+printf 'CONTROL_PLANE_URL=%s\\nENROLLMENT_TOKEN=%s\\nAGENT_ID=%s\\nREQUESTS_CA_BUNDLE=%s\\n' {url} {token} {id} '/etc/safe-endpoint/ca.crt' \
+  > /etc/safe-endpoint/agent.env\n\
 chmod 0600 /etc/safe-endpoint/agent.env\n\
-install -m 0755 safe-endpoint-agent /usr/local/bin/safe-endpoint-agent\n\
+install -m 0755 agent /usr/local/bin/safe-endpoint-agent\n\
 if command -v systemctl >/dev/null 2>&1; then\n\
   cat > /etc/systemd/system/safe-endpoint-agent.service <<'UNIT'\n\
 [Unit]\nDescription=Safe Endpoint Agent\nAfter=network-online.target\nWants=network-online.target\n\
@@ -21,15 +23,46 @@ UNIT\n\
   systemctl daemon-reload\n\
   systemctl enable --now safe-endpoint-agent\n\
 else\n\
-  nohup safe-endpoint-agent >/var/log/safe-endpoint-agent.log 2>&1 &\n\
+  nohup /usr/local/bin/safe-endpoint-agent >/var/log/safe-endpoint-agent.log 2>&1 &\n\
 fi\n",
-        url = control_plane_url,
-        token = enrollment_token,
-        id = agent_id,
+        url = shell_quote(control_plane_url),
+        token = shell_quote(enrollment_token),
+        id = shell_quote(agent_id),
     )
 }
 
+/// Validates that a value is a legitimate hostname or IP suitable for SSH/agent connections.
+/// Rejects URLs with schemes, shell metacharacters, and path traversal patterns.
+fn valid_target(value: &str) -> bool {
+    if value.is_empty() || value.len() > 255 {
+        return false;
+    }
+    // Reject bare URLs with schemes
+    if value.starts_with("http://") || value.starts_with("https://")
+        || value.starts_with("file://") || value.starts_with("ftp://")
+    {
+        return false;
+    }
+    // Reject shell metacharacters and path traversal
+    if value.contains("..") || value.contains('`') || value.contains(';')
+        || value.contains('|') || value.contains('&') || value.contains('$')
+        || value.contains('>') || value.contains('<')
+        || value.contains('(') || value.contains(')')
+    {
+        return false;
+    }
+    // Allow: alphanumeric, dots, hyphens, underscores, colons, brackets (for IPv6)
+    // Reject anything else
+    value.chars().all(|character| {
+        character.is_ascii_alphanumeric()
+            || matches!(character, '.' | '-' | '_' | ':' | '[' | ']')
+    })
+}
+
 fn ssh_command(address: &str, user: &str, key_path: Option<&str>, script: &str) -> Result<String> {
+    if !valid_target(address) || !valid_target(user) {
+        return Err(anyhow!("invalid ssh address or user"));
+    }
     let mut command = Command::new("ssh");
     command
         .arg("-o")
@@ -39,9 +72,15 @@ fn ssh_command(address: &str, user: &str, key_path: Option<&str>, script: &str) 
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new");
     if let Some(key) = key_path.filter(|value| !value.is_empty()) {
+        if !Path::new(key).is_absolute() || !Path::new(key).is_file() {
+            return Err(anyhow!("ssh key path must be an existing absolute file"));
+        }
         command.arg("-i").arg(key);
     }
-    command.arg(format!("{}@{}", user, address)).arg("sh -s");
+    command
+        .arg("--")
+        .arg(format!("{}@{}", user, address))
+        .arg("sh -s");
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

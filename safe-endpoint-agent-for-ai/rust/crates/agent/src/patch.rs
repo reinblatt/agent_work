@@ -20,9 +20,9 @@ pub fn patch(payload: &Value) -> Value {
     let fixed_value = util::string_or_null(fixed_version.clone());
     let requested_value = util::string_or_null(package.clone());
 
-    let configured_mode = env_or("PATCH_MODE", "real");
-    let mode = if real_available() {
-        configured_mode
+    let configured_mode = env_or("PATCH_MODE", "simulate").to_ascii_lowercase();
+    let mode = if configured_mode == "real" && real_available() {
+        "real".to_string()
     } else {
         "simulate".to_string()
     };
@@ -48,7 +48,10 @@ pub fn patch(payload: &Value) -> Value {
     }
 
     let use_requested = mode == "real"
-        && package.as_deref().map(safe_token).unwrap_or(false)
+        && package
+            .as_deref()
+            .map(|value| safe_token(value) && package_allowed(value))
+            .unwrap_or(false)
         && fixed_version.as_deref().map(safe_token).unwrap_or(true);
     let target = if use_requested {
         package.clone().unwrap_or_default()
@@ -56,7 +59,7 @@ pub fn patch(payload: &Value) -> Value {
         env_or("PATCH_TARGET_PACKAGE", LAB_PACKAGE_TARGET)
     };
 
-    if target == LAB_PACKAGE_TARGET && !use_requested {
+    if mode == "real" && target == LAB_PACKAGE_TARGET && !use_requested {
         reset_lab_package();
     }
 
@@ -606,10 +609,28 @@ fn real_available() -> bool {
 }
 
 fn safe_token(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "+.-_:".contains(character))
+    let mut characters = value.chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_alphanumeric() => characters
+            .all(|character| character.is_ascii_alphanumeric() || "+.-_:".contains(character)),
+        _ => false,
+    }
+}
+
+fn package_allowlist() -> Vec<String> {
+    env_or(
+        "PATCH_PACKAGE_ALLOWLIST",
+        "safe-endpoint-lab-patch,xz-utils,libwebp7,openssh-server,nginx,curl",
+    )
+    .split(',')
+    .map(str::trim)
+    .filter(|value| !value.is_empty())
+    .map(str::to_string)
+    .collect()
+}
+
+fn package_allowed(package: &str) -> bool {
+    package_allowlist().iter().any(|value| value == package)
 }
 
 fn package_version(package: &str) -> Option<String> {
@@ -635,7 +656,7 @@ fn run_precheck(mode: &str, package: &str, use_requested: bool) -> Value {
         "disk_space_ok": disk_space_ok(),
         "services_healthy": service_active("nginx"),
         "reboot_required": reboot_ok(),
-        "package_allowed": mode == "simulate" || use_requested || ["curl", "nginx", LAB_PACKAGE_TARGET].contains(&package),
+        "package_allowed": mode == "simulate" || use_requested || package_allowed(package),
         "package_present": mode == "simulate" || package_version(package).is_some()
     });
     let passed = checks
@@ -695,12 +716,14 @@ fn rollback(snapshot: &Value) -> Value {
     let mut restored = Vec::new();
     let mut errors = Vec::new();
     let method = snapshot.get("method").cloned().unwrap_or(Value::Null);
+    let mode = as_string(snapshot.get("mode")).unwrap_or_else(|| "simulate".to_string());
 
-    let state_path = as_string(snapshot.get("path")).unwrap_or_else(|| PATCH_STATE_FILE.to_string());
-    let state_exists = snapshot.get("exists").and_then(Value::as_bool).unwrap_or(false);
+    // Snapshots only ever describe the agent's own state files. Ignoring any
+    // caller-supplied path prevents rollback from becoming an arbitrary
+    // root-owned file write/delete primitive.
     restore_state(
-        &state_path,
-        state_exists,
+        PATCH_STATE_FILE,
+        snapshot.get("exists").and_then(Value::as_bool).unwrap_or(false),
         snapshot.get("content"),
         "state file",
         &mut restored,
@@ -712,27 +735,21 @@ fn rollback(snapshot: &Value) -> Value {
         .or_else(|| snapshot.get("hotpatch_state"))
         .filter(|value| value.is_object());
     if let Some(hotpatch) = hotpatch {
-        let path = as_string(hotpatch.get("path"))
-            .unwrap_or_else(|| HOTPATCH_STATE_FILE.to_string());
-        let exists = hotpatch.get("exists").and_then(Value::as_bool).unwrap_or(false);
         restore_state(
-            &path,
-            exists,
+            HOTPATCH_STATE_FILE,
+            hotpatch.get("exists").and_then(Value::as_bool).unwrap_or(false),
             hotpatch.get("content"),
             "hotpatch state file",
             &mut restored,
             &mut errors,
         );
     } else {
-        let path = as_string(snapshot.get("hotpatch_path"))
-            .unwrap_or_else(|| HOTPATCH_STATE_FILE.to_string());
-        let exists = snapshot
-            .get("hotpatch_exists")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         restore_state(
-            &path,
-            exists,
+            HOTPATCH_STATE_FILE,
+            snapshot
+                .get("hotpatch_exists")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
             snapshot.get("hotpatch_content"),
             "hotpatch state file",
             &mut restored,
@@ -740,36 +757,41 @@ fn rollback(snapshot: &Value) -> Value {
         );
     }
 
-    if method.as_str() != Some("hot_patch") {
+    if mode == "real" && method.as_str() != Some("hot_patch") {
         let package = as_string(snapshot.get("package"))
             .or_else(|| as_string(snapshot.get("requested_package")));
         if let Some(package) = package {
             let before = as_string(snapshot.get("package_version_before"))
                 .or_else(|| as_string(snapshot.get("version_before")));
-            match before {
-                Some(before) => {
-                    let deb = format!("{}/{}_{}_all.deb", LAB_PACKAGE_REPO, package, before);
-                    let package_target = format!("{}={}", package, before);
-                    let use_deb = package == LAB_PACKAGE_TARGET && Path::new(&deb).is_file();
-                    let args: Vec<&str> = if use_deb {
-                        vec!["install", "-y", "--allow-downgrades", deb.as_str()]
-                    } else {
-                        vec!["install", "-y", "--allow-downgrades", package_target.as_str()]
-                    };
-                    let (code, _, stderr) = apt_install(&args);
-                    let restored_version = package_version(&package);
-                    if code == 0 && restored_version.as_deref() == Some(before.as_str()) {
-                        restored.push(format!("package:{}={}", package, before));
-                    } else {
-                        errors.push(format!(
-                            "package downgrade: rc={} version={} {}",
-                            code,
-                            restored_version.unwrap_or_else(|| "unknown".to_string()),
-                            util::tail_lines(&stderr, 1).join(" ")
-                        ));
+            if !safe_token(&package) || !package_allowed(&package) {
+                errors.push(format!("package rollback refused: {} is not allowlisted", package));
+            } else {
+                match before {
+                    Some(before) if safe_token(&before) => {
+                        let deb = format!("{}/{}_{}_all.deb", LAB_PACKAGE_REPO, package, before);
+                        let package_target = format!("{}={}", package, before);
+                        let use_deb = package == LAB_PACKAGE_TARGET && Path::new(&deb).is_file();
+                        let args: Vec<&str> = if use_deb {
+                            vec!["install", "-y", "--allow-downgrades", deb.as_str()]
+                        } else {
+                            vec!["install", "-y", "--allow-downgrades", package_target.as_str()]
+                        };
+                        let (code, _, stderr) = apt_install(&args);
+                        let restored_version = package_version(&package);
+                        if code == 0 && restored_version.as_deref() == Some(before.as_str()) {
+                            restored.push(format!("package:{}={}", package, before));
+                        } else {
+                            errors.push(format!(
+                                "package downgrade: rc={} version={} {}",
+                                code,
+                                restored_version.unwrap_or_else(|| "unknown".to_string()),
+                                util::tail_lines(&stderr, 1).join(" ")
+                            ));
+                        }
                     }
+                    Some(_) => errors.push("package rollback refused: invalid version".to_string()),
+                    None => restored.push(format!("package:{}=unknown", package)),
                 }
-                None => restored.push(format!("package:{}=unknown", package)),
             }
         }
     }
@@ -790,6 +812,10 @@ fn restore_state(
     restored: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
+    if path != PATCH_STATE_FILE && path != HOTPATCH_STATE_FILE {
+        errors.push(format!("{}: path is not agent-owned state", label));
+        return;
+    }
     if exists {
         let text = match content {
             Some(Value::String(value)) => value.clone(),

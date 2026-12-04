@@ -152,21 +152,28 @@ fn build_client() -> Result<Client> {
 }
 
 async fn enroll(client: &Client, base_url: &str) -> Result<(String, String)> {
-    let existing = env_or("AGENT_ID", "");
+    let configured_id = env_or("AGENT_ID", "");
     let fallback_token = env_or("AGENT_TOKEN", "");
-    if !existing.is_empty() {
-        return Ok((existing, fallback_token));
+    if !configured_id.is_empty() && !fallback_token.is_empty() {
+        return Ok((configured_id, fallback_token));
     }
 
     let enrollment_token = env_or("ENROLLMENT_TOKEN", "");
     if enrollment_token.is_empty() {
-        return Err(anyhow!("ENROLLMENT_TOKEN is required"));
+        return Err(anyhow!(
+            "ENROLLMENT_TOKEN is required unless AGENT_ID and AGENT_TOKEN are both set"
+        ));
     }
+    let requested_id = if configured_id.is_empty() {
+        random_hex(8)
+    } else {
+        configured_id
+    };
 
     let deadline = std::time::Instant::now() + ENROLLMENT_DEADLINE;
     loop {
         let body = json!({
-            "agent_id": random_hex(8),
+            "agent_id": requested_id,
             "token": enrollment_token,
             "env": env_or("ENV", "staging"),
             "role": env_or("AGENT_ROLE", "endpoint")

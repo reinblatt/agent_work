@@ -1,5 +1,8 @@
 # Rust build output
 **/target/
+
+# Empty/scratch directory
+/1000/
 **/*.rs.bk
 
 # Local run artifacts / databases / logs

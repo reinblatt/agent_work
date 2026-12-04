@@ -51,6 +51,7 @@ pub async fn correlation_id_middleware(
 async fn main() -> anyhow::Result<()> {
     let config = Config::load();
     config.validate()?;
+    logging::init_logger(&config)?;
     let conn = db::open_and_init(&config.db_path)?;
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
@@ -61,6 +62,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/index.html", get(handlers::index))
         .route("/console/{asset}", get(handlers::console_asset))
         .route("/health", get(handlers::health))
+        .route("/ready", get(handlers::health))
         .route("/agent/enroll", post(handlers::enroll))
         .route("/agent/heartbeat", post(handlers::heartbeat))
         .route("/agent/jobs", get(handlers::agent_jobs))
